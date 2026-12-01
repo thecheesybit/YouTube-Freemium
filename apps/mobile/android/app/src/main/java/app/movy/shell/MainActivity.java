@@ -386,6 +386,8 @@ public class MainActivity extends BridgeActivity {
                 @Override public void onPlayerStateChanged(PlayerHost.State state) {
                     if (state == PlayerHost.State.HIDDEN) {
                         if (!isAnyFullscreen()) applyRestOrientation();
+                        // The video was closed: its media card goes with it (unless YouTube Music is playing).
+                        if (!musicOwns && playbackService != null) playbackService.stopServiceSafely();
                     }
                 }
                 @Override public void onOpenBrowse(String url) {
@@ -1030,6 +1032,10 @@ public class MainActivity extends BridgeActivity {
                     startService(serviceIntent);
                 }
                 bindService(serviceIntent, serviceConn, Context.BIND_AUTO_CREATE);
+            } else if (isPlaying && prefs.backgroundPlayEnabled() && playbackService != null && !playbackService.isShown()) {
+                // The card was dismissed or timed out (service stopped but still bound): playback started again.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(serviceIntent);
+                else startService(serviceIntent);
             }
             pendingMedia = new Object[]{isPlaying, title, artist, artworkUrl, (long) duration, (long) position};
             if (playbackService != null) {

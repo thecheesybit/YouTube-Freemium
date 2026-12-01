@@ -279,6 +279,10 @@
     style.id = 'ytf-ad-hide-css';
     let css = '@keyframes ytfspin{to{transform:rotate(360deg)}} ' + SELECTORS.adContainers.join(', ') + ', ytm-open-app-button-renderer, .open-app-button, ytm-app-banner-renderer, ytm-mealbar-promo-renderer, ytm-upsell-dialog-renderer, a[href*="play.google.com/store/apps/details?id=com.google.android.youtube"] { display: none !important; }';
     css += ' * { -webkit-tap-highlight-color: transparent !important; }';
+    // Feed cards light up the instant a finger lands and snap off when the touch turns into a scroll, so
+    // scrolling flickered. Like Android's tap timeout: show the press only after ~110 ms, fade it out.
+    css += ' .ytSpecTouchFeedbackShapeFill, .ytSpecTouchFeedbackShapeStroke { transition: opacity 150ms ease !important; }';
+    css += ' .ytSpecTouchFeedbackShapeDown .ytSpecTouchFeedbackShapeFill, .ytSpecTouchFeedbackShapeDown .ytSpecTouchFeedbackShapeStroke { transition-delay: 110ms !important; }';
     css += ' body { -webkit-user-select: none !important; -webkit-touch-callout: none !important; }';
     css += ' input, textarea { -webkit-user-select: text !important; }';
     if (IS_PHONE_SPLIT && ROLE === 'player') {
@@ -1692,7 +1696,9 @@
         lastTap = { side, at: now, wasPlaying: !!(v && !v.paused) };
         return; // a normal tap: YouTube handles it
       }
-      swallow(e); // a seek tap: YouTube must not see it (no pause toggle, no hold-for-2x)
+      // A seek tap: YouTube must not see it (no pause toggle, no hold-for-2x). Passive listener: stopping
+      // propagation is enough here, and the lift's preventDefault (touchend) blocks the click.
+      e.stopImmediatePropagation();
       const v = shortsVideo();
       if (isDouble && !inChain) {
         chain = { side, until: 0, total: 0 };
@@ -1705,7 +1711,7 @@
       chain.swallowEnd = true;
       seek(side);
       showBubble(side, chain.total);
-    }, { capture: true, passive: false });
+    }, { capture: true, passive: true }); // passive: a non-passive touchstart on window delays every scroll
     window.addEventListener('touchend', (e) => {
       if (chain && chain.swallowEnd) { chain.swallowEnd = false; swallow(e); }
     }, { capture: true, passive: false });

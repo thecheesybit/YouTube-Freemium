@@ -44,7 +44,7 @@ public class PlaybackService extends Service implements AudioManager.OnAudioFocu
     private static final String CHANNEL_ID = "playback";
     private static final int NOTIFICATION_ID = 1001;
     private static final String TAG = "PlaybackService";
-    private static final long INACTIVE_TIMEOUT_MS = 2 * 60 * 1000L; // 2 minutes
+    private static final long INACTIVE_TIMEOUT_MS = 3 * 60 * 1000L; // paused this long: the card goes away
 
     public interface ActionCallback {
         void onPlay();
@@ -73,6 +73,12 @@ public class PlaybackService extends Service implements AudioManager.OnAudioFocu
     private Bitmap currentArtworkBitmap = null;
     private long currentDurationMs = 0;
     private long currentPositionMs = 0;
+    /**
+     * True while the media card (notification, lock screen, the system's media capsule) is up. Like YouTube
+     * Premium: only real playback puts it up; pausing makes it dismissable; dismiss, close, swipe-away while
+     * paused, or a long pause take it down, and a later "paused" report never brings it back.
+     */
+    private boolean shown = false;
 
     private final Runnable stopInactiveTask = this::stopServiceSafely;
 
@@ -149,7 +155,18 @@ public class PlaybackService extends Service implements AudioManager.OnAudioFocu
         PendingIntent pi = PendingIntent.getActivity(this, 0, intent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         mediaSession.setSessionActivity(pi);
-        mediaSession.setActive(true);
+        // Activated when playback starts (show()), not on creation: an idle session must not surface anywhere.
+    }
+
+    /** Puts the card up for real playback. */
+    private void show() {
+        if (shown) return;
+        shown = true;
+        if (mediaSession != null) mediaSession.setActive(true);
+    }
+
+    public boolean isShown() {
+        return shown;
     }
 
     private void initLocks() {
@@ -177,6 +194,9 @@ public class PlaybackService extends Service implements AudioManager.OnAudioFocu
         this.currentPositionMs = positionSec * 1000L;
 
         handler.removeCallbacks(stopInactiveTask);
+
+        if (!playing && !shown) return; // nothing is up and nothing plays: stay invisible
+        if (playing) show();
 
         if (playing) {
             acquireLocks();
@@ -231,6 +251,12 @@ public class PlaybackService extends Service implements AudioManager.OnAudioFocu
                 try (InputStream in = conn.getInputStream()) {
                     bmp = BitmapFactory.decodeStream(in);
                 }
+                // YouTube's 4:3 thumbnails letterbox the 16:9 frame: crop the black bars off.
+                if (bmp != null && urlStr.contains("ytimg.com")
+                        && Math.abs(bmp.getWidth() * 3 - bmp.getHeight() * 4) <= bmp.getWidth() / 20) {
+                    int h = bmp.getWidth() * 9 / 16;
+                    bmp = Bitmap.createBitmap(bmp, 0, (bmp.getHeight() - h) / 2, bmp.getWidth(), h);
+                }
             } catch (Exception e) {
                 // ignore
             }
@@ -244,6 +270,20 @@ public class PlaybackService extends Service implements AudioManager.OnAudioFocu
     }
 
     private void updateNotification() {
+        if (!shown) return;
+        Notification n = buildNotification();
+        if (isPlaying) {
+            startForeground(NOTIFICATION_ID, n);
+        } else {
+            // Paused: keep the card but let go of the foreground, so it can be swiped away and the system's
+            // media capsule is not held open.
+            stopForeground(Service.STOP_FOREGROUND_DETACH);
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(NOTIFICATION_ID, n);
+        }
+    }
+
+    private Notification buildNotification() {
         Intent contentIntent = new Intent(this, MainActivity.class);
         PendingIntent contentPi = PendingIntent.getActivity(this, 0, contentIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
@@ -285,9 +325,7 @@ public class PlaybackService extends Service implements AudioManager.OnAudioFocu
                 .setMediaSession(mediaSession.getSessionToken())
                 .setShowActionsInCompactView(0, 1, 2);
         nb.setStyle(style);
-
-        Notification notification = nb.build();
-        startForeground(NOTIFICATION_ID, notification);
+        return nb.build();
     }
 
     private PendingIntent buildActionPendingIntent(String action, int reqCode) {
@@ -299,7 +337,12 @@ public class PlaybackService extends Service implements AudioManager.OnAudioFocu
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && intent.getAction() != null) {
+        if (intent == null || intent.getAction() == null) {
+            // Started by the app because playback began (startForegroundService): go foreground at once.
+            show();
+            isPlaying = true;
+            startForeground(NOTIFICATION_ID, buildNotification());
+        } else {
             String act = intent.getAction();
             if (ACTION_PLAY.equals(act)) {
                 if (callback != null) callback.onPlay();
@@ -345,14 +388,27 @@ public class PlaybackService extends Service implements AudioManager.OnAudioFocu
     public void onAudioFocusChange(int focusChange) { }
 
     public void stopServiceSafely() {
+        handler.removeCallbacks(stopInactiveTask);
+        shown = false;
         isPlaying = false;
         releaseLocks();
         abandonAudioFocus();
         if (mediaSession != null) {
+            // STOPPED before going inactive: system / OEM media capsules must not keep a stale "playing" entry.
+            mediaSession.setPlaybackState(new PlaybackState.Builder().setState(PlaybackState.STATE_STOPPED, 0, 0f).build());
             mediaSession.setActive(false);
         }
-        stopForeground(true);
+        stopForeground(Service.STOP_FOREGROUND_REMOVE);
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) nm.cancel(NOTIFICATION_ID); // a paused (detached) card is no longer the foreground one
         stopSelf();
+    }
+
+    /** App swiped away from Recents: a paused card has nothing left to control. Playing keeps going. */
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        if (!isPlaying) stopServiceSafely();
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override
